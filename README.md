@@ -11,7 +11,7 @@
 8. [API Reference](#api-reference)
 9. [Configuration](#configuration)
 10. [Development Guide](#development-guide)
-11. [Performance Characteristics](#performance-characteristics)
+11. [Performance](#performance)
 12. [Deployment](#deployment)
 
 ## Project Overview
@@ -30,9 +30,8 @@ This is a comprehensive Spring Boot application that implements High-Frequency T
 - **Java 21**: Latest LTS version with modern language features
 - **Spring Boot 3.4.5**: Enterprise-grade framework with auto-configuration
 - **Spring Web**: RESTful API development
-- **Spring JPA**: Data persistence (configured with H2 database)
 - **Spring Actuator**: Production-ready monitoring and management
-- **Lombok**: Reduced boilerplate code
+- **JUnit 5**: Concurrency, accounting and restart tests
 - **Maven**: Build automation and dependency management
 
 ## Architecture Deep Dive
@@ -63,33 +62,23 @@ This is a comprehensive Spring Boot application that implements High-Frequency T
 └─────────────────────────────────────────────────────────────────┘
 ```
 
-### Threading Model
+### Concurrency Model
 
-The system employs a sophisticated multi-threaded architecture with dedicated threads for each major component:
+Four loops run on a `ScheduledExecutorService` with four threads: market data (1 ms delay),
+signal generation (5 ms), order management (10 ms) and risk monitoring (100 ms).
+A failed run is logged and does not cancel later runs. `stop()` waits for the loops to finish,
+and the engine can be started again afterwards.
 
-1. **Market Data Processor Thread** (1ms sleep cycle)
-   - Processes incoming market ticks
-   - Updates order books in real-time
-   - Maintains historical data with fixed lookback window
-   - Calculates processing latency metrics
+| Shared state | How it is protected |
+| --- | --- |
+| Price window per symbol | `PriceHistory`: bounded `ArrayDeque` behind one monitor, readers get an immutable copy |
+| Top of book | Immutable `Quote` record swapped through a `volatile` reference |
+| Positions | `ConcurrentHashMap` of `Position` objects with synchronized methods |
+| Daily P&L | `DoubleAdder` |
+| Sizing and placing an order | One trade lock, so the signal and risk loops cannot interleave |
+| Counters and run flag | `AtomicLong`, `AtomicBoolean` |
 
-2. **Signal Generator Thread** (5ms sleep cycle)
-   - Analyzes market data and historical patterns
-   - Executes three distinct trading strategies
-   - Combines signals with weighted approach
-   - Makes trading decisions based on signal strength
-
-3. **Order Manager Thread** (10ms sleep cycle)
-   - Handles order lifecycle management
-   - Updates existing orders based on market changes
-   - Manages order staleness (100ms timeout)
-   - Simulates exchange interactions
-
-4. **Risk Manager Thread** (100ms sleep cycle)
-   - Monitors position limits and exposure
-   - Tracks daily P&L against loss limits
-   - Triggers emergency shutdown when necessary
-   - Enforces position reduction when limits exceeded
+Market data is a simulated random walk and fills are immediate. No exchange is connected.
 
 ### Processing Flow
 
@@ -169,14 +158,7 @@ The main orchestrator class that coordinates all system components:
 - `LOOKBACK_PERIOD`: Historical data window size (default: 100 ticks)
 - `SIGNAL_THRESHOLD`: Minimum signal strength to trade (default: 0.0002)
 
-**Threading Architecture:**
-```java
-ExecutorService executorService = Executors.newFixedThreadPool(4);
-executorService.submit(this::marketDataProcessor);
-executorService.submit(this::signalGenerator);
-executorService.submit(this::orderManager);
-executorService.submit(this::riskManager);
-```
+**Threading:** see the Concurrency Model section.
 
 ### 2. AlgorithmService (`service/AlgorithmService.java`)
 
@@ -264,7 +246,7 @@ public class Position {
 Exploits deviations from simple moving average:
 
 ```java
-public double calculateStatArbSignal(Queue<MarketTick> history, double currentPrice) {
+public double calculateStatArbSignal(List<MarketTick> history, double currentPrice) {
     double sum = history.stream()
             .mapToDouble(tick -> (tick.getBid() + tick.getAsk()) / 2.0)
             .sum();
@@ -283,7 +265,7 @@ public double calculateStatArbSignal(Queue<MarketTick> history, double currentPr
 Uses Z-score analysis for mean reversion opportunities:
 
 ```java
-public double calculateMeanReversionSignal(Queue<MarketTick> history, double currentPrice) {
+public double calculateMeanReversionSignal(List<MarketTick> history, double currentPrice) {
     // Calculate historical mean and standard deviation
     double mean = calculateMean(prices);
     double stdDev = calculateStandardDeviation(prices, mean);
@@ -302,7 +284,7 @@ public double calculateMeanReversionSignal(Queue<MarketTick> history, double cur
 Captures short-term directional momentum:
 
 ```java
-public double calculateMomentumSignal(Queue<MarketTick> history) {
+public double calculateMomentumSignal(List<MarketTick> history) {
     MarketTick[] ticks = history.toArray(new MarketTick[0]);
     
     // Compare recent 10% of data with older 10%
@@ -320,7 +302,7 @@ public double calculateMomentumSignal(Queue<MarketTick> history) {
 
 ### Signal Combination
 ```java
-public double calculateCombinedSignal(Queue<MarketTick> history, OrderBook book) {
+public double calculateCombinedSignal(List<MarketTick> history, OrderBook book) {
     double statArb = calculateStatArbSignal(history, midPrice);
     double meanRev = calculateMeanReversionSignal(history, midPrice);
     double momentum = calculateMomentumSignal(history);
@@ -510,19 +492,17 @@ java -jar target/hft-application-0.0.1-SNAPSHOT.jar
 ./mvnw jacoco:report
 ```
 
-### Testing Strategy
-The application includes:
-- **Unit Tests**: Component-level testing with mocked dependencies
-- **Integration Tests**: End-to-end API testing with embedded server
-- **Performance Tests**: Latency and throughput benchmarking
-- **Risk Tests**: Validation of risk management scenarios
+### Testing
+`./mvnw test` runs a context load test plus tests for the bounded price window under concurrent
+reads and writes, concurrent fills and P&L, realized profit on partial close and flip, and
+stopping and restarting the engine.
 
 ### Adding New Strategies
 To add a new trading strategy:
 
 1. **Extend SignalGenerator**:
 ```java
-public double calculateNewSignal(Queue<MarketTick> history, OrderBook book) {
+public double calculateNewSignal(List<MarketTick> history, OrderBook book) {
     // Implement your strategy logic
     return signalValue;
 }
@@ -542,25 +522,9 @@ algorithm.newSignalWeight=0.2
 algorithm.newSignalParameter=0.001
 ```
 
-## Performance Characteristics
-
-### Latency Metrics
-- **Average Processing Latency**: ~0.2ms per market tick
-- **Signal Generation Time**: ~5ms per cycle
-- **Order Submission Time**: ~1ms (simulated)
-- **Risk Check Frequency**: Every 100ms
-
-### Throughput Capabilities
-- **Market Data Processing**: 1,000+ ticks/second
-- **Order Generation**: 200+ orders/second
-- **Concurrent Symbol Support**: 100+ symbols
-- **Memory Usage**: ~500MB baseline, ~1GB under load
-
-### Scalability Considerations
-- **Thread Pool Size**: Fixed at 4 threads (configurable)
-- **Data Structure Efficiency**: ConcurrentHashMap for thread safety
-- **Memory Management**: Fixed-size historical data queues
-- **GC Optimization**: Minimal object allocation in hot paths
+## Performance
+`GET /api/algorithm/performance` reports message count, order count, average tick processing
+time and P&L for the running simulation. No benchmark results are claimed here.
 
 ## Deployment
 
