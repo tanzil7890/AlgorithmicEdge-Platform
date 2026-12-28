@@ -4,6 +4,7 @@ import com.trading.hft_application.core.HFTAlgorithm;
 import com.trading.hft_application.model.OrderBook;
 import com.trading.hft_application.model.Position;
 import jakarta.annotation.PreDestroy;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import java.util.HashMap;
@@ -17,9 +18,14 @@ public class AlgorithmService {
 
     private final HFTAlgorithm algorithm;
 
-    public AlgorithmService() {
-        // Initialize with default parameters
-        this.algorithm = new HFTAlgorithm();
+    public AlgorithmService(
+            @Value("${algorithm.maxPositionSize:1000000}") double maxPositionSize,
+            @Value("${algorithm.maxOrderSize:100000}") double maxOrderSize,
+            @Value("${algorithm.maxDailyLoss:50000}") double maxDailyLoss,
+            @Value("${algorithm.lookbackPeriod:100}") int lookbackPeriod,
+            @Value("${algorithm.signalThreshold:0.0002}") double signalThreshold) {
+        this.algorithm = new HFTAlgorithm(maxPositionSize, maxOrderSize, maxDailyLoss,
+                lookbackPeriod, signalThreshold);
 
         // Add some test symbols for demonstration
         addTestSymbols();
