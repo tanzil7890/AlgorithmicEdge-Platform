@@ -7,11 +7,12 @@ import com.trading.hft_application.core.signal.SignalGenerator;
 import com.trading.hft_application.model.*;
 
 import java.util.Map;
-import java.util.PriorityQueue;
-import java.util.Queue;
+import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -29,7 +30,7 @@ public class HFTAlgorithm {
 
     // Market state
     private final Map<String, OrderBook> orderBooks = new ConcurrentHashMap<>();
-    private final Map<String, Queue<MarketTick>> marketHistory = new ConcurrentHashMap<>();
+    private final Map<String, PriceHistory> marketHistory = new ConcurrentHashMap<>();
 
     // Trading state
     private final Map<String, Position> positions = new ConcurrentHashMap<>();
@@ -42,7 +43,8 @@ public class HFTAlgorithm {
 
     // System state
     private final AtomicBoolean isRunning = new AtomicBoolean(false);
-    private final ExecutorService executorService;
+    private final Object tradeLock = new Object();
+    private volatile ScheduledExecutorService scheduler;
 
     // Components
     private final SignalGenerator signalGenerator;
@@ -71,272 +73,160 @@ public class HFTAlgorithm {
         this.signalGenerator = new SignalGenerator(SIGNAL_THRESHOLD);
         this.riskManager = new RiskManager(MAX_POSITION_SIZE, MAX_ORDER_SIZE, MAX_DAILY_LOSS);
         this.orderManager = new OrderManager();
-
-        // Create thread pool
-        this.executorService = Executors.newFixedThreadPool(4);
     }
 
     /**
-     * Initializes and starts the HFT algorithm
+     * Starts the four engine loops on a fresh scheduler, so the engine can be restarted after a stop.
      */
-    public void start() {
-        if (isRunning.compareAndSet(false, true)) {
-            System.out.println("Starting HFT Algorithm...");
-
-            executorService.submit(this::marketDataProcessor);
-            executorService.submit(this::signalGenerator);
-            executorService.submit(this::orderManager);
-            executorService.submit(this::riskManager);
-
-            System.out.println("HFT Algorithm started successfully.");
-        } else {
+    public synchronized void start() {
+        if (!isRunning.compareAndSet(false, true)) {
             System.out.println("HFT Algorithm is already running.");
+            return;
         }
+        scheduler = Executors.newScheduledThreadPool(4);
+        schedule(this::processMarketData, 1);
+        schedule(this::generateSignals, 5);
+        schedule(this::manageOrders, 10);
+        schedule(this::monitorRisk, 100);
+        System.out.println("HFT Algorithm started successfully.");
     }
 
-    /**
-     * Stops the HFT algorithm
-     */
-    public void stop() {
-        if (isRunning.compareAndSet(true, false)) {
-            System.out.println("Stopping HFT Algorithm...");
-
-            // Cancel all active orders
-            for (long orderId : activeOrders.keySet()) {
-                orderManager.cancelOrder(orderId, activeOrders);
+    /** Runs a task repeatedly. A failure is logged and does not cancel later runs. */
+    private void schedule(Runnable task, long delayMillis) {
+        scheduler.scheduleWithFixedDelay(() -> {
+            try {
+                task.run();
+            } catch (RuntimeException e) {
+                System.err.println("Engine task failed: " + e);
             }
-
-            // Shutdown thread pool
-            executorService.shutdown();
-
-            System.out.println("HFT Algorithm stopped successfully.");
-        } else {
-            System.out.println("HFT Algorithm is not running.");
-        }
+        }, 0, delayMillis, TimeUnit.MILLISECONDS);
     }
 
     /**
-     * Emergency shutdown - cancels all orders and closes positions
+     * Stops the loops, waits for them to finish, then cancels open orders.
+     */
+    public synchronized void stop() {
+        if (!isRunning.compareAndSet(true, false)) {
+            System.out.println("HFT Algorithm is not running.");
+            return;
+        }
+        scheduler.shutdown();
+        try {
+            if (!scheduler.awaitTermination(2, TimeUnit.SECONDS)) {
+                scheduler.shutdownNow();
+            }
+        } catch (InterruptedException e) {
+            scheduler.shutdownNow();
+            Thread.currentThread().interrupt();
+        }
+        cancelAllOrders();
+        System.out.println("HFT Algorithm stopped successfully.");
+    }
+
+    /**
+     * Emergency shutdown: cancels all orders and closes positions. Safe to call from an engine thread,
+     * because it never waits for the scheduler it may be running on.
      */
     public void emergencyShutdown() {
         System.out.println("EMERGENCY SHUTDOWN INITIATED");
-
         isRunning.set(false);
-
-        // Cancel all active orders
-        for (long orderId : activeOrders.keySet()) {
-            orderManager.cancelOrder(orderId, activeOrders);
-        }
-
-        // Close all positions
-        for (String symbol : positions.keySet()) {
-            Position position = positions.get(symbol);
-            OrderBook book = orderBooks.get(symbol);
-
-            if (position != null && book != null && position.getSize() != 0) {
-                Order order = riskManager.createClosePositionOrder(symbol, position.getSize(), book);
-                orderManager.submitOrder(order, activeOrders);
+        synchronized (tradeLock) {
+            cancelAllOrders();
+            for (Position position : positions.values()) {
+                OrderBook book = orderBooks.get(position.getSymbol());
+                if (book != null && position.getSize() != 0) {
+                    execute(riskManager.createClosePositionOrder(position.getSymbol(), position.getSize(), book));
+                }
             }
         }
-
-        // Shutdown thread pool
-        executorService.shutdown();
-
+        ScheduledExecutorService current = scheduler;
+        if (current != null) {
+            current.shutdown();
+        }
         System.out.println("Emergency shutdown completed.");
     }
 
-    /**
-     * Processes incoming market data
-     */
-    private void marketDataProcessor() {
-        System.out.println("Market data processor started");
-
-        while (isRunning.get()) {
-            try {
-                // In a real system, this would receive data from exchange
-                MarketTick tick = receiveMarketData();
-                if (tick != null) {
-                    long startTime = System.nanoTime();
-
-                    // Update order book
-                    String symbol = tick.getSymbol();
-                    OrderBook book = orderBooks.computeIfAbsent(symbol, s -> new OrderBook(s));
-                    book.update(tick);
-
-                    // Store historical data with fixed size
-                    Queue<MarketTick> history = marketHistory.computeIfAbsent(
-                            symbol, s -> new PriorityQueue<>((a, b) -> a.getTimestamp().compareTo(b.getTimestamp()))
-                    );
-                    history.add(tick);
-                    while (history.size() > LOOKBACK_PERIOD) {
-                        history.poll();
-                    }
-
-                    // Calculate latency for performance monitoring
-                    long latency = System.nanoTime() - startTime;
-                    latencySum.addAndGet(latency);
-                    messageCount.incrementAndGet();
-                }
-
-                // Prevent CPU spinning
-                Thread.sleep(1);
-            } catch (Exception e) {
-                System.err.println("Error in market data processor: " + e.getMessage());
-            }
+    private void cancelAllOrders() {
+        for (long orderId : activeOrders.keySet()) {
+            orderManager.cancelOrder(orderId, activeOrders);
         }
-
-        System.out.println("Market data processor stopped");
     }
 
-    /**
-     * Generates trading signals and places orders
-     */
-    private void signalGenerator() {
-        System.out.println("Signal generator started");
-
-        while (isRunning.get()) {
-            try {
-                for (String symbol : orderBooks.keySet()) {
-                    OrderBook book = orderBooks.get(symbol);
-                    Queue<MarketTick> history = marketHistory.get(symbol);
-
-                    if (book != null && history != null && history.size() >= LOOKBACK_PERIOD) {
-                        // Calculate market metrics
-                        double midPrice = (book.getAsk() + book.getBid()) / 2.0;
-                        double vol = signalGenerator.calculateVolatility(history);
-
-                        // Update volatility tracking
-                        riskManager.updateVolatility(symbol, vol);
-
-                        // Calculate combined signal
-                        double combinedSignal = signalGenerator.calculateCombinedSignal(history, book);
-
-                        // Execute trades if signal exceeds threshold
-                        if (signalGenerator.isSignalActionable(combinedSignal)) {
-                            // Determine trade direction and size
-                            boolean isBuy = combinedSignal > 0;
-
-                            Position position = positions.get(symbol);
-                            double orderSize = riskManager.calculateOrderSize(
-                                    symbol, combinedSignal, vol, midPrice, position
-                            );
-
-                            // Create and submit order
-                            if (orderSize > 0) {
-                                Order order = new Order(
-                                        System.nanoTime(),
-                                        symbol,
-                                        isBuy ? OrderType.BUY : OrderType.SELL,
-                                        isBuy ? book.getAsk() : book.getBid(),
-                                        orderSize
-                                );
-                                orderManager.submitOrder(order, activeOrders);
-                                orderCount.incrementAndGet();
-
-                                // Update position (in real system would happen after execution)
-                                double profit = orderManager.updatePosition(order, positions);
-
-                                // Update P&L tracking
-                                riskManager.updatePnL(profit);
-                            }
-                        }
-                    }
-                }
-
-                // Run signal generation at appropriate frequency
-                Thread.sleep(5);
-            } catch (Exception e) {
-                System.err.println("Error in signal generator: " + e.getMessage());
-            }
+    /** Submits an order and applies the simulated fill to the position and P&L. */
+    private void execute(Order order) {
+        synchronized (tradeLock) {
+            orderManager.submitOrder(order, activeOrders);
+            orderCount.incrementAndGet();
+            riskManager.updatePnL(orderManager.updatePosition(order, positions));
         }
-
-        System.out.println("Signal generator stopped");
     }
 
-    /**
-     * Manages existing orders (cancellations, modifications)
-     */
-    private void orderManager() {
-        System.out.println("Order manager started");
-
-        while (isRunning.get()) {
-            try {
-                // Process order updates
-                orderManager.manageActiveOrders(activeOrders, orderBooks);
-
-                // Run at appropriate frequency
-                Thread.sleep(10);
-            } catch (Exception e) {
-                System.err.println("Error in order manager: " + e.getMessage());
-            }
+    /** Simulated feed: a small random walk for every tracked symbol. */
+    private void processMarketData() {
+        for (OrderBook book : orderBooks.values()) {
+            long startTime = System.nanoTime();
+            OrderBook.Quote quote = book.getQuote();
+            double move = 1.0 + (ThreadLocalRandom.current().nextDouble() - 0.5) * 0.001;
+            updateMarketData(book.getSymbol(), quote.bid() * move, quote.ask() * move,
+                    quote.bidSize(), quote.askSize());
+            latencySum.addAndGet(System.nanoTime() - startTime);
+            messageCount.incrementAndGet();
         }
-
-        System.out.println("Order manager stopped");
     }
 
-    /**
-     * Monitors and enforces risk limits
-     */
-    private void riskManager() {
-        System.out.println("Risk manager started");
+    private void generateSignals() {
+        for (OrderBook book : orderBooks.values()) {
+            String symbol = book.getSymbol();
+            PriceHistory window = marketHistory.get(symbol);
+            if (window == null || window.size() < LOOKBACK_PERIOD) {
+                continue;
+            }
+            List<MarketTick> history = window.snapshot();
+            OrderBook.Quote quote = book.getQuote();
+            double vol = signalGenerator.calculateVolatility(history);
+            riskManager.updateVolatility(symbol, vol);
 
-        while (isRunning.get()) {
-            try {
-                // Check risk limits
-                if (riskManager.areLimitsExceeded(positions, orderBooks)) {
-                    System.out.println("Risk limits exceeded. Initiating emergency shutdown.");
-                    emergencyShutdown();
-                    break;
+            double signal = signalGenerator.calculateCombinedSignal(history, book);
+            if (!signalGenerator.isSignalActionable(signal)) {
+                continue;
+            }
+            boolean isBuy = signal > 0;
+            synchronized (tradeLock) {
+                if (!isRunning.get()) {
+                    return;
                 }
-
-                // Check individual position limits
-                for (Position position : positions.values()) {
-                    String symbol = position.getSymbol();
-                    OrderBook book = orderBooks.get(symbol);
-
-                    if (book != null) {
-                        double midPrice = (book.getAsk() + book.getBid()) / 2.0;
-                        double positionValue = Math.abs(position.getSize() * midPrice);
-
-                        // If position too large, reduce it
-                        if (positionValue > MAX_POSITION_SIZE) {
-                            Order reduceOrder = riskManager.createReducePositionOrder(
-                                    symbol, position.getSize(), midPrice
-                            );
-                            orderManager.submitOrder(reduceOrder, activeOrders);
-                        }
-                    }
+                double orderSize = riskManager.calculateOrderSize(
+                        symbol, signal, vol, quote.mid(), positions.get(symbol));
+                if (orderSize > 0) {
+                    execute(new Order(Order.nextId(), symbol, isBuy ? OrderType.BUY : OrderType.SELL,
+                            isBuy ? quote.ask() : quote.bid(), orderSize));
                 }
-
-                // Run at appropriate frequency
-                Thread.sleep(100);
-            } catch (Exception e) {
-                System.err.println("Error in risk manager: " + e.getMessage());
             }
         }
-
-        System.out.println("Risk manager stopped");
     }
 
-    /**
-     * Simulated market data receiver - in real system would connect to exchange
-     */
-    private MarketTick receiveMarketData() {
-        // This is a placeholder. In a real system, this would receive data from an exchange
-        // For testing, we'll generate random market data if there are no market data feeds
+    private void manageOrders() {
+        orderManager.manageActiveOrders(activeOrders, orderBooks);
+    }
 
-        // Only generate test data if we have no symbols being tracked or we're explicitly in test mode
-        if (!orderBooks.isEmpty()) {
-            return null;
+    private void monitorRisk() {
+        if (riskManager.areLimitsExceeded(positions, orderBooks)) {
+            System.out.println("Risk limits exceeded. Initiating emergency shutdown.");
+            emergencyShutdown();
+            return;
         }
-
-        // Create a dummy market tick for "BTC-USD"
-        double basePrice = 50000.0;
-        double randomOffset = (Math.random() - 0.5) * 100;
-        double bid = basePrice + randomOffset;
-        double ask = bid + 1.0 + (Math.random() * 2.0);
-
-        return new MarketTick("BTC-USD", bid, ask, 1.0, 1.0);
+        for (Position position : positions.values()) {
+            OrderBook book = orderBooks.get(position.getSymbol());
+            if (book == null) {
+                continue;
+            }
+            synchronized (tradeLock) {
+                double midPrice = book.getQuote().mid();
+                if (isRunning.get() && Math.abs(position.getSize() * midPrice) > MAX_POSITION_SIZE) {
+                    execute(riskManager.createReducePositionOrder(position.getSymbol(), position.getSize(), midPrice));
+                }
+            }
+        }
     }
 
     /**
@@ -352,10 +242,7 @@ public class HFTAlgorithm {
         orderBooks.put(symbol, book);
 
         // Initialize market history
-        Queue<MarketTick> history = marketHistory.computeIfAbsent(
-                symbol, s -> new PriorityQueue<>((a, b) -> a.getTimestamp().compareTo(b.getTimestamp()))
-        );
-        history.add(tick);
+        marketHistory.computeIfAbsent(symbol, s -> new PriceHistory(LOOKBACK_PERIOD)).add(tick);
     }
 
     /**
@@ -368,14 +255,7 @@ public class HFTAlgorithm {
         OrderBook book = orderBooks.computeIfAbsent(symbol, s -> new OrderBook(s));
         book.update(tick);
 
-        // Store historical data with fixed size
-        Queue<MarketTick> history = marketHistory.computeIfAbsent(
-                symbol, s -> new PriorityQueue<>((a, b) -> a.getTimestamp().compareTo(b.getTimestamp()))
-        );
-        history.add(tick);
-        while (history.size() > LOOKBACK_PERIOD) {
-            history.poll();
-        }
+        marketHistory.computeIfAbsent(symbol, s -> new PriceHistory(LOOKBACK_PERIOD)).add(tick);
     }
 
     /**

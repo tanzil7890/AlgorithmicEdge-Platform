@@ -18,60 +18,63 @@ public class Position {
         this.totalProfit = 0.0;
     }
 
-    public void updatePosition(double newSize, double price) {
-        double oldValue = size * avgPrice;
-
-        if ((size > 0 && newSize < 0) || (size < 0 && newSize > 0)) {
-            // Position flipping - calculate profit
-            lastTradeProfit = size * (price - avgPrice);
-            totalProfit += lastTradeProfit;
-
-            // Reset position
-            size = newSize;
-            avgPrice = price;
-        } else {
-            // Adding to position - update average price
-            double newValue = newSize * price;
-            size += newSize;
-
-            if (size != 0) {
-                avgPrice = (oldValue + newValue) / size;
+    /**
+     * Applies a fill (positive size buys, negative sells) using average-cost accounting.
+     *
+     * @return profit or loss realized by this fill
+     */
+    public synchronized double updatePosition(double delta, double price) {
+        double realized = 0.0;
+        double updated = size + delta;
+        if (size == 0 || Math.signum(size) == Math.signum(delta)) {
+            if (updated != 0) {
+                avgPrice = (size * avgPrice + delta * price) / updated;
             }
-
-            lastTradeProfit = 0;
+        } else {
+            double closed = Math.min(Math.abs(delta), Math.abs(size));
+            realized = closed * Math.signum(size) * (price - avgPrice);
+            if (updated == 0) {
+                avgPrice = 0.0;
+            } else if (Math.signum(updated) != Math.signum(size)) {
+                avgPrice = price;
+            }
         }
+        size = updated;
+        lastTradeProfit = realized;
+        totalProfit += realized;
+        return realized;
     }
 
     public String getSymbol() {
         return symbol;
     }
 
-    public double getSize() {
+    public synchronized double getSize() {
         return size;
     }
 
-    public double getAvgPrice() {
+    public synchronized double getAvgPrice() {
         return avgPrice;
     }
 
-    public double getLastTradeProfit() {
+    public synchronized double getLastTradeProfit() {
         return lastTradeProfit;
     }
 
-    public double getTotalProfit() {
+    public synchronized double getTotalProfit() {
         return totalProfit;
     }
 
-    public double getCurrentValue(double currentPrice) {
+    public synchronized double getCurrentValue(double currentPrice) {
         return size * currentPrice;
     }
 
-    public double getUnrealizedPnL(double currentPrice) {
+    public synchronized double getUnrealizedPnL(double currentPrice) {
         return size * (currentPrice - avgPrice);
     }
 
     @Override
-    public String toString() {
+    public synchronized String toString() {
         return "Position{" +
                 "symbol='" + symbol + '\'' +
                 ", size=" + size +

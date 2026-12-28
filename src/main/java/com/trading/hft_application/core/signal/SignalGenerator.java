@@ -5,7 +5,7 @@ package com.trading.hft_application.core.signal;
 import com.trading.hft_application.model.MarketTick;
 import com.trading.hft_application.model.OrderBook;
 
-import java.util.Queue;
+import java.util.List;
 
 /**
  * Responsible for generating trading signals based on market data
@@ -20,7 +20,7 @@ public class SignalGenerator {
     /**
      * Calculates combined trading signal from multiple strategies
      */
-    public double calculateCombinedSignal(Queue<MarketTick> history, OrderBook book) {
+    public double calculateCombinedSignal(List<MarketTick> history, OrderBook book) {
         if (history == null || history.size() < 2 || book == null) {
             return 0.0;
         }
@@ -50,7 +50,7 @@ public class SignalGenerator {
     /**
      * Calculates statistical arbitrage signal
      */
-    public double calculateStatArbSignal(Queue<MarketTick> history, double currentPrice) {
+    public double calculateStatArbSignal(List<MarketTick> history, double currentPrice) {
         // Simple moving average calculation
         double sum = history.stream()
                 .mapToDouble(tick -> (tick.getBid() + tick.getAsk()) / 2.0)
@@ -65,7 +65,7 @@ public class SignalGenerator {
     /**
      * Calculates mean reversion signal
      */
-    public double calculateMeanReversionSignal(Queue<MarketTick> history, double currentPrice) {
+    public double calculateMeanReversionSignal(List<MarketTick> history, double currentPrice) {
         // Z-score based mean reversion
         double[] prices = history.stream()
                 .mapToDouble(tick -> (tick.getBid() + tick.getAsk()) / 2.0)
@@ -94,27 +94,15 @@ public class SignalGenerator {
     /**
      * Calculates momentum signal
      */
-    public double calculateMomentumSignal(Queue<MarketTick> history) {
-        // Momentum based on recent price changes
-        MarketTick[] ticks = history.toArray(new MarketTick[0]);
-        if (ticks.length < 10) {
+    public double calculateMomentumSignal(List<MarketTick> history) {
+        // Momentum: newest 10% of the window against the oldest 10% (history is in arrival order)
+        int n = history.size();
+        if (n < 10) {
             return 0;
         }
-
-        double recentAvg = 0;
-        double olderAvg = 0;
-
-        // Recent average (last 10%)
-        for (int i = ticks.length - 1; i >= ticks.length * 0.9; i--) {
-            recentAvg += (ticks[i].getBid() + ticks[i].getAsk()) / 2.0;
-        }
-        recentAvg /= (ticks.length * 0.1);
-
-        // Older average (first 10%)
-        for (int i = 0; i < ticks.length * 0.1; i++) {
-            olderAvg += (ticks[i].getBid() + ticks[i].getAsk()) / 2.0;
-        }
-        olderAvg /= (ticks.length * 0.1);
+        int window = Math.max(1, n / 10);
+        double recentAvg = averageMid(history.subList(n - window, n));
+        double olderAvg = averageMid(history.subList(0, window));
 
         // Return normalized momentum
         return (recentAvg - olderAvg) / olderAvg;
@@ -123,7 +111,7 @@ public class SignalGenerator {
     /**
      * Calculates volatility for a specific symbol
      */
-    public double calculateVolatility(Queue<MarketTick> history) {
+    public double calculateVolatility(List<MarketTick> history) {
         if (history == null || history.size() < 2) {
             return 0.001;
         }
@@ -150,5 +138,12 @@ public class SignalGenerator {
 
         // Return normalized volatility
         return vol / mean;
+    }
+
+    private double averageMid(List<MarketTick> ticks) {
+        return ticks.stream()
+                .mapToDouble(tick -> (tick.getBid() + tick.getAsk()) / 2.0)
+                .average()
+                .orElse(0.0);
     }
 }

@@ -1,9 +1,17 @@
 package com.trading.hft_application.model;
 
+import java.util.concurrent.atomic.AtomicLong;
+
 /**
  * Represents an order in the trading system
  */
 public class Order {
+    private static final AtomicLong IDS = new AtomicLong();
+
+    public static long nextId() {
+        return IDS.incrementAndGet();
+    }
+
     private final long orderId;
     private final String symbol;
     private final OrderType type;
