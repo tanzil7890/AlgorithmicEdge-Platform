@@ -1,33 +1,31 @@
 package com.trading.hft_application.model;
 
-import java.util.HashMap;
-import java.util.Map;
-
 /**
- * Represents an order book for a specific symbol
+ * Top of book for one symbol. The quote is an immutable record swapped through a volatile
+ * reference, so a reader never sees the bid of one tick with the ask of another.
  */
 public class OrderBook {
+
+    public record Quote(double bid, double ask, double bidSize, double askSize) {
+        public double mid() {
+            return (bid + ask) / 2.0;
+        }
+    }
+
     private final String symbol;
-    private double bid;
-    private double ask;
-    private double bidSize;
-    private double askSize;
-    private final Map<Double, Double> bids = new HashMap<>();
-    private final Map<Double, Double> asks = new HashMap<>();
+    private volatile Quote quote = new Quote(0, 0, 0, 0);
 
     public OrderBook(String symbol) {
         this.symbol = symbol;
     }
 
     public void update(MarketTick tick) {
-        this.bid = tick.getBid();
-        this.ask = tick.getAsk();
-        this.bidSize = tick.getBidSize();
-        this.askSize = tick.getAskSize();
+        quote = new Quote(tick.getBid(), tick.getAsk(), tick.getBidSize(), tick.getAskSize());
+    }
 
-        // In a real system, would update full order book
-        bids.put(tick.getBid(), tick.getBidSize());
-        asks.put(tick.getAsk(), tick.getAskSize());
+    /** Use this when more than one field is needed. */
+    public Quote getQuote() {
+        return quote;
     }
 
     public String getSymbol() {
@@ -35,36 +33,24 @@ public class OrderBook {
     }
 
     public double getBid() {
-        return bid;
+        return quote.bid();
     }
 
     public double getAsk() {
-        return ask;
+        return quote.ask();
     }
 
     public double getBidSize() {
-        return bidSize;
+        return quote.bidSize();
     }
 
     public double getAskSize() {
-        return askSize;
-    }
-
-    public Map<Double, Double> getBids() {
-        return new HashMap<>(bids);
-    }
-
-    public Map<Double, Double> getAsks() {
-        return new HashMap<>(asks);
+        return quote.askSize();
     }
 
     @Override
     public String toString() {
-        return "OrderBook{" +
-                "symbol='" + symbol + '\'' +
-                ", bid=" + bid +
-                ", ask=" + ask +
-                ", spread=" + (ask - bid) +
-                '}';
+        Quote q = quote;
+        return "OrderBook{symbol='" + symbol + "', bid=" + q.bid() + ", ask=" + q.ask() + '}';
     }
 }
