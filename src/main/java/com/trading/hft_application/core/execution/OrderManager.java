@@ -72,7 +72,6 @@ public class OrderManager {
     public double updatePosition(Order order, Map<String, Position> positions) {
         String symbol = order.getSymbol();
         double size = order.getSize();
-        double profit = 0.0;
 
         if (order.getType() == com.trading.hft_application.model.OrderType.SELL) {
             size = -size;
@@ -80,10 +79,7 @@ public class OrderManager {
 
         // Update position
         Position position = positions.computeIfAbsent(symbol, s -> new Position(s, 0.0, 0.0));
-        position.updatePosition(size, order.getPrice());
-
-        // Return profit from this trade
-        return position.getLastTradeProfit();
+        return position.updatePosition(size, order.getPrice());
     }
 
     /**
