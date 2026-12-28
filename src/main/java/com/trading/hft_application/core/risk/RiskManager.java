@@ -4,10 +4,10 @@ import com.trading.hft_application.model.OrderBook;
 import com.trading.hft_application.model.Position;
 import com.trading.hft_application.model.Order;
 import com.trading.hft_application.model.OrderType;
-import lombok.Getter;
 
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.DoubleAdder;
 
 /**
  * Responsible for monitoring and enforcing risk limits
@@ -17,8 +17,7 @@ public class RiskManager {
     private final double MAX_ORDER_SIZE;
     private final double MAX_DAILY_LOSS;
 
-    @Getter
-    private double pnlToday = 0.0;
+    private final DoubleAdder pnlToday = new DoubleAdder();
     private final Map<String, Double> symbolVolatility = new ConcurrentHashMap<>();
 
     public RiskManager(double maxPositionSize, double maxOrderSize, double maxDailyLoss) {
@@ -31,29 +30,15 @@ public class RiskManager {
      * Checks if risk limits are exceeded
      */
     public boolean areLimitsExceeded(Map<String, Position> positions, Map<String, OrderBook> orderBooks) {
-        double totalExposure = 0.0;
-
-        // Calculate total exposure across all positions
-        for (Position position : positions.values()) {
-            String symbol = position.getSymbol();
-            OrderBook book = orderBooks.get(symbol);
-
-            if (book != null) {
-                double midPrice = (book.getAsk() + book.getBid()) / 2.0;
-                double positionValue = Math.abs(position.getSize() * midPrice);
-                totalExposure += positionValue;
-            }
-        }
-
         // Check daily loss limit
-        return pnlToday < -MAX_DAILY_LOSS;
+        return getPnlToday() < -MAX_DAILY_LOSS;
     }
 
     /**
      * Updates PnL tracking
      */
     public void updatePnL(double profit) {
-        pnlToday += profit;
+        pnlToday.add(profit);
     }
 
     /**
@@ -102,7 +87,7 @@ public class RiskManager {
         double reduceAmount = currentSize - targetSize;
 
         return new Order(
-                System.nanoTime(),
+                Order.nextId(),
                 symbol,
                 currentSize > 0 ? OrderType.SELL : OrderType.BUY,
                 currentSize > 0 ? currentPrice * 0.999 : currentPrice * 1.001, // Aggressive pricing
@@ -115,12 +100,16 @@ public class RiskManager {
      */
     public Order createClosePositionOrder(String symbol, double size, OrderBook book) {
         return new Order(
-                System.nanoTime(),
+                Order.nextId(),
                 symbol,
                 size > 0 ? OrderType.SELL : OrderType.BUY,
                 size > 0 ? book.getBid() * 0.99 : book.getAsk() * 1.01, // Aggressive pricing
                 Math.abs(size)
         );
+    }
+
+    public double getPnlToday() {
+        return pnlToday.sum();
     }
 
     public double getMaxPositionSize() {
